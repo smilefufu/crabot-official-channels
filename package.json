@@ -1,0 +1,39 @@
+{
+  "name": "crabot-channel-matrix",
+  "version": "0.1.0",
+  "description": "Standalone Matrix channel plugin for Crabot (Appservice + /sync + Kroki Mermaid + Outline integration)",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "start:standalone": "node dist/standalone.js"
+  },
+  "license": "Apache-2.0",
+  "crabot": {
+    "host_api": 1
+  },
+  "dependencies": {
+    "marked": "15.0.12"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~5.8.0",
+    "vitest": "^2.1.8"
+  },
+  "peerDependencies": {
+    "cordis": "4.0.0-rc.12"
+  },
+  "peerDependenciesMeta": {
+    "cordis": {
+      "optional": true
+    }
+  },
+  "files": [
+    "dist",
+    "crabot-module.yaml"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

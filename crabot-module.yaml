@@ -1,0 +1,86 @@
+module_id: channel-matrix
+name: Matrix
+version: 0.1.0
+module_type: channel
+description: 企业私有化 Matrix (Synapse Appservice) 私聊与群聊渠道，支持 Markdown、Kroki Mermaid 转图、远端历史与 Outline 文档联动
+protocol_version: "0.2.0"
+runtime:
+  type: nodejs
+  version: ">=22.12.0"
+install: corepack pnpm install --frozen-lockfile
+build: corepack pnpm run build
+entry: dist/main.js
+config_schema:
+  type: object
+  required: [MATRIX_HOMESERVER_URL, MATRIX_AS_TOKEN, MATRIX_BOT_USER_ID]
+  properties:
+    MATRIX_HOMESERVER_URL:
+      type: string
+      title: Homeserver URL
+      description: Matrix Synapse 访问地址（如 https://im.vongcloud.com 或内网地址），变更后需重启
+      x-runtime-path: credentials.homeserver_url
+    MATRIX_AS_TOKEN:
+      type: string
+      title: Application Service Token
+      format: password
+      description: Synapse crabot-appservice.yaml 中的 as_token，变更后需重启
+      x-runtime-path: credentials.as_token
+    MATRIX_BOT_USER_ID:
+      type: string
+      title: Bot Matrix User ID
+      description: 必须在 appservice 命名空间内的虚拟账号，如 @crabot-dev:im.vongcloud.com，变更后需重启
+      x-runtime-path: credentials.bot_user_id
+    MATRIX_BOT_DISPLAY_NAME:
+      type: string
+      title: Bot 显示名称
+      default: "Crabot"
+      description: 虚拟账号在 Matrix 房间内的显示昵称，变更后需重启
+      x-runtime-path: credentials.display_name
+    MATRIX_ONLY_RESPOND_TO_MENTIONS:
+      type: string
+      title: 群聊仅响应 @Crabot 或回复
+      enum: ["true", "false"]
+      enum_titles: ["是", "否"]
+      default: "true"
+      x-runtime-path: group.only_respond_to_mentions
+    MATRIX_AUTO_JOIN_INVITES:
+      type: string
+      title: 收到邀请自动进群
+      enum: ["true", "false"]
+      enum_titles: ["是", "否"]
+      default: "true"
+      x-runtime-path: group.auto_join_invites
+    MATRIX_KROKI_URL:
+      type: string
+      title: Kroki Mermaid 渲染地址（可选）
+      description: 如 http://127.0.0.1:18007 或 https://im-kroki/；留空则原样发送 Mermaid 代码块
+      x-runtime-path: rendering.kroki_url
+    MATRIX_OUTLINE_URL:
+      type: string
+      title: Outline 文档地址（可选）
+      description: 如 https://docs.vongcloud.com；与 API Key 同时配置时启用群消息 📝 一键存文档
+      x-runtime-path: outline.base_url
+    MATRIX_OUTLINE_API_KEY:
+      type: string
+      title: Outline API Key（可选）
+      format: password
+      description: Outline 账号设置生成的 API Token，用于 📝 一键归档到知识库
+      x-runtime-path: outline.api_key
+    MATRIX_OUTLINE_COLLECTION_ID:
+      type: string
+      title: Outline 默认 Collection ID（可选）
+      description: 留空则自动选取首个可写 Collection
+      x-runtime-path: outline.collection_id
+    MATRIX_CACHE_MAX_DAYS:
+      type: string
+      title: 交互缓存保留天数
+      default: "30"
+      x-runtime-path: cache.max_days
+    MATRIX_CACHE_MAX_MESSAGES:
+      type: string
+      title: 每个会话最多缓存消息数
+      default: "1000"
+      x-runtime-path: cache.max_messages_per_session
+author: Private IM Research
+license: Apache-2.0
+keywords: [matrix, synapse, channel, messaging, mermaid, outline]

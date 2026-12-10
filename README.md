@@ -1,0 +1,72 @@
+# crabot-channel-matrix
+
+独立开发的 Matrix 渠道模块（基于 Synapse Application Service + `/sync` 长轮询 + Kroki Mermaid 出站转图 + Outline `📝` 一键归档），协议层与 **Crabot Channel Protocol v0.1.10** 及 `CordisChannelHost`（`host_api: 1`）对齐，既可独立运行/测试，也可无缝被 Crabot 收录。
+
+---
+
+## 核心特性
+
+1. **Appservice 虚拟账号托管与多 Agent 互 `@`**
+   - 基于 `as_token` + `?user_id=` 伪装，无需维护 MAS 短效 OIDC Token，无需公网回调 URL；
+   - 启动自动注册命名空间内账号（如 `@crabot-dev:im.vongcloud.com`）并校验 `whoami`；
+   - 仅丢弃本 Bot 自身回显，允许同一群内多个 `@crabot-*` Agent 互相 `@` 并保留 `m.mentions`；
+   - 群聊默认 `only_respond_to_mentions = true`（支持 `update_config` 热更新），真实提及（`m.mentions.user_ids` / `matrix.to` 链接）或回复本 Bot 消息均触发；私聊无需 `@`；收到 `is_direct` 邀请自动加入并识别为 `private` 会话。
+2. **原生 Markdown + Kroki Mermaid 零 Fork 出站渲染**
+   - `marked` v15 安全渲染为 Matrix `org.matrix.custom.html`（完整 GFM 表格、代码块、列表、无属性 `<details><summary>`，过滤 XSS 与危险外链）；
+   - 可选配置 `MATRIX_KROKI_URL`（如 `http://127.0.0.1:18007`）：自动截取 ```` ```mermaid ```` 渲染 PNG 上传至 Synapse 媒体库，在正文中原位插入 `<img src="mxc://...">` 并附带 `<details><summary>查看 Mermaid 源码</summary>`；Kroki 异常或超时自动降级为代码块，不阻塞消息发送。
+3. **Matrix 媒体收发、远端历史与 Reaction**
+   - 入站图片自动下载（优先 `/_matrix/client/v1/media/download`，对旧版兼容回退 `/_matrix/media/v3/download`），文件走懒加载句柄（`fetch_image` / `fetch_media`，7 天 TTL 清理）；
+   - `send_message` 支持 `file_path` / `media[]`（100 MiB 上限校验）、`mentions`、`quote_message_id`、`thread_id` 与代码块防撕裂分片；自动忽略 Crabot Admin Chat 专用的 `request_ids` / `delivery_id` / `task_id`；
+   - `get_history` 直查 Synapse `/_matrix/client/v3/rooms/{roomId}/messages`（10 页 / 15 秒预算，支持 `time_range.start/end`、`after/before` 别名、`limit`、`keyword`，超预算返回 `earliest_scanned_timestamp`）；
+   - `add_reaction` 将 `acknowledged` 映射为 Matrix `m.reaction` `👀`。
+4. **Stage 3 群聊消息 `📝` 一键存 Outline**
+   - 配置 `MATRIX_OUTLINE_URL` + `MATRIX_OUTLINE_API_KEY` 后，群友对任意包含方案或 Mermaid 的消息贴 `📝` Reaction，插件直接读取原始 Markdown 源码创建 Outline 文档并回链 + 贴 `✅`。
+
+---
+
+## 环境变量配置
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `MATRIX_HOMESERVER_URL` | 是 | - | Matrix Synapse 地址（如 `https://im.vongcloud.com`） |
+| `MATRIX_AS_TOKEN` | 是 | - | `crabot-appservice.yaml` 中的 `as_token` |
+| `MATRIX_BOT_USER_ID` | 是 | - | 命名空间内 Bot 账号（如 `@crabot-dev:im.vongcloud.com`） |
+| `MATRIX_BOT_DISPLAY_NAME` | 否 | `Crabot` | Bot 在房间内显示昵称 |
+| `MATRIX_ONLY_RESPOND_TO_MENTIONS` | 否 | `true` | 群聊仅响应 `@本Bot` 或回复（热生效） |
+| `MATRIX_AUTO_JOIN_INVITES` | 否 | `true` | 收到房间邀请自动加入（热生效） |
+| `MATRIX_KROKI_URL` | 否 | `""` | Kroki 地址（如 `http://127.0.0.1:18007`） |
+| `MATRIX_OUTLINE_URL` | 否 | `""` | Outline 地址（如 `https://docs.vongcloud.com`） |
+| `MATRIX_OUTLINE_API_KEY` | 否 | `""` | Outline API Token |
+| `MATRIX_OUTLINE_COLLECTION_ID` | 否 | `""` | 目标 Collection ID（留空自动取首个） |
+| `MATRIX_CACHE_MAX_DAYS` | 否 | `30` | 本地交互缓存保留天数 |
+| `MATRIX_CACHE_MAX_MESSAGES` | 否 | `1000` | 单会话本地缓存上限条数 |
+
+---
+
+## 独立构建、测试与调试运行
+
+```bash
+cd packages/crabot-channel-matrix
+pnpm install
+pnpm run build
+pnpm test
+
+# 独立启动调试（默认监听 127.0.0.1:18100 提供 /health 与 /rpc/<method>，入站事件打印到 stdout）
+MATRIX_HOMESERVER_URL="https://im.vongcloud.com" \
+MATRIX_AS_TOKEN="<your-as-token>" \
+MATRIX_BOT_USER_ID="@crabot-dev:im.vongcloud.com" \
+MATRIX_KROKI_URL="http://127.0.0.1:18007" \
+pnpm run start:standalone
+```
+
+已支持的 18 个 RPC 方法（与 Crabot Channel Protocol v0.1.10 一致）：
+`get_capabilities`, `send_message`, `add_reaction`, `fetch_image`, `fetch_media`, `get_config`, `update_config`, `get_sessions`, `get_session`, `delete_session`, `get_history`, `get_message`, `get_platform_user_info`, `find_or_create_private_session`, `sync_sessions`, `list_contacts`, `list_groups`, `list_group_members`。
+
+---
+
+## Crabot 侧收录对接指南（零重写）
+
+本模块已实现官方 Cordis 插件入口 `apply(ctx, config)` 与 `createConfig(env)`（[src/main.ts](src/main.ts)），以及包清单 [crabot-module.yaml](crabot-module.yaml) 和 `package.json` 的 `"crabot": { "host_api": 1 }`。后续在 Crabot 侧收录只需：
+
+1. **可选切换共享依赖**：在 [src/protocol.ts](src/protocol.ts) 中将本地 `ChannelRpcError` 一行替换为 `export { RpcError as ChannelRpcError } from 'crabot-shared'`（当前 `name = 'RpcError'` 已可被 `formatHandlerError` 识别，不改也能工作，若 `crabot-shared` 按 `instanceof RpcError` 判断则建议做此替换）；
+2. **注册官方渠道目录**：在 Crabot 的 `channel-catalog.ts`、`channel-presentation.ts` 与依赖清单中加入 `{ platform: 'matrix', name: 'Matrix' }`，并将 `crabot-channel-matrix` 发布到 npm 或本地 workspace。
