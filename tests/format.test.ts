@@ -72,6 +72,41 @@ describe('Matrix Markdown formatter & Kroki Mermaid rendering', () => {
     expect(res.body).toContain('```mermaid')
   })
 
+  it('sends Bearer Authorization header to Kroki only when krokiAuthToken is provided', async () => {
+    const uploadMedia = vi.fn(async () => ({ content_uri: 'mxc://im.vongcloud.com/png-auth' }))
+    const seenHeaders: Array<{ url: string; auth: string | null }> = []
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      seenHeaders.push({ url: String(url), auth: headers.get('Authorization') })
+      return new Response(VALID_PNG, { status: 200, headers: { 'Content-Type': 'image/png' } })
+    })
+
+    const md = '```mermaid\nsequenceDiagram\nA->>B: ping\n```'
+    await renderMatrixMessage(md, {
+      krokiUrl: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png',
+      krokiAuthToken: 'secret-as-token',
+      uploadMedia,
+      fetchImpl: fetchImpl as unknown as typeof globalThis.fetch,
+    })
+    await renderMatrixMessage(md, {
+      krokiUrl: 'https://im.vongcloud.com/_crabot/kroki',
+      krokiAuthToken: 'secret-as-token',
+      uploadMedia,
+      fetchImpl: fetchImpl as unknown as typeof globalThis.fetch,
+    })
+    await renderMatrixMessage(md, {
+      krokiUrl: 'http://127.0.0.1:18007',
+      uploadMedia,
+      fetchImpl: fetchImpl as unknown as typeof globalThis.fetch,
+    })
+
+    expect(seenHeaders).toEqual([
+      { url: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png', auth: 'Bearer secret-as-token' },
+      { url: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png', auth: 'Bearer secret-as-token' },
+      { url: 'http://127.0.0.1:18007/mermaid/png', auth: null },
+    ])
+  })
+
   it('falls back cleanly to code block when Kroki returns HTTP 500 or invalid PNG', async () => {
     const warn = vi.fn()
     const uploadMedia = vi.fn(async () => ({ content_uri: 'mxc://should/not-happen' }))

@@ -50,6 +50,24 @@ export interface MatrixChannelDeps {
   onWarn?: (message: string) => void
 }
 
+/**
+ * Attach `as_token` as Bearer auth for Kroki only when Kroki shares the exact same URL origin
+ * as the Matrix homeserver (e.g. `https://im.vongcloud.com/_crabot/kroki/mermaid/png`),
+ * preventing token leakage to local or third-party Kroki services.
+ */
+export function resolveKrokiAuthToken(
+  krokiUrl: string | undefined,
+  homeserverUrl: string,
+  asToken: string,
+): string | undefined {
+  if (!krokiUrl || !asToken) return undefined
+  try {
+    return new URL(krokiUrl).origin === new URL(homeserverUrl).origin ? asToken : undefined
+  } catch {
+    return undefined
+  }
+}
+
 const CAPABILITIES: ChannelCapabilities = {
   supported_message_types: ['text', 'image', 'file'],
   supported_features: ['mention', 'quote', 'reaction', 'thread'],
@@ -512,6 +530,11 @@ export class MatrixChannel {
         try {
           const rendered = await renderMatrixMessage(chunks[i], {
             krokiUrl: this.settings.value.rendering.kroki_url,
+            krokiAuthToken: resolveKrokiAuthToken(
+              this.settings.value.rendering.kroki_url,
+              this.settings.value.credentials.homeserver_url,
+              this.settings.value.credentials.as_token,
+            ),
             uploadMedia: (bytes, mime, filename) => this.api.uploadMedia(bytes, mime, filename),
             fetchImpl: this.fetchImpl,
             mentions: i === 0 ? features?.mentions : undefined,

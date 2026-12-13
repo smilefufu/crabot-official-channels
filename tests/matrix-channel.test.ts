@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mountMatrixChannel } from '../src/main.js'
-import { MatrixChannel } from '../src/matrix-channel.js'
+import { MatrixChannel, resolveKrokiAuthToken } from '../src/matrix-channel.js'
 import type { ChannelPluginContext, ChannelService, Event } from '../src/protocol.js'
 import { MockMatrixApi } from './mock-matrix-api.js'
 
@@ -299,5 +299,55 @@ describe('MatrixChannel & Cordis host integration', () => {
     expect(emitted.some(e => e.type === 'channel.session_changed' && (e.payload as { type: string }).type === 'removed')).toBe(true)
 
     await channel.stop()
+  })
+
+  it('attaches as_token to Kroki requests only when same-origin with homeserver_url', async () => {
+    expect(
+      resolveKrokiAuthToken(
+        'https://im.vongcloud.com/_crabot/kroki/mermaid/png',
+        'https://im.vongcloud.com',
+        'as-secret-token',
+      ),
+    ).toBe('as-secret-token')
+    expect(resolveKrokiAuthToken('https://kroki.io', 'https://im.vongcloud.com', 'as-secret-token')).toBeUndefined()
+    expect(resolveKrokiAuthToken('http://127.0.0.1:18007', 'https://im.vongcloud.com', 'as-secret-token')).toBeUndefined()
+    expect(resolveKrokiAuthToken('not-a-url', 'https://im.vongcloud.com', 'as-secret-token')).toBeUndefined()
+
+    const VALID_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+    const seenKrokiAuth: Array<{ url: string; auth: string | null }> = []
+    const runSendWithKroki = async (krokiUrl: string) => {
+      const dir = makeTempDir()
+      const api = new MockMatrixApi()
+      const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        seenKrokiAuth.push({ url: String(url), auth: new Headers(init?.headers).get('Authorization') })
+        return new Response(VALID_PNG, { status: 200, headers: { 'Content-Type': 'image/png' } })
+      })
+      const channel = new MatrixChannel(
+        {
+          module_id: 'channel-matrix',
+          port: 18103,
+          data_dir: dir,
+          env: { ...BASE_ENV, MATRIX_KROKI_URL: krokiUrl },
+        },
+        { api, fetchImpl: fetchImpl as unknown as typeof globalThis.fetch },
+      )
+      await channel.start()
+      const svc = channel.channelService()
+      await svc.methods.sync_sessions({})
+      const sessions = (await svc.methods.get_sessions({})) as { items: Array<{ id: string }> }
+      await svc.methods.send_message({
+        session_id: sessions.items[0].id,
+        content: { type: 'text', text: '```mermaid\ngraph LR; A-->B;\n```' },
+      })
+      await channel.stop()
+    }
+
+    await runSendWithKroki('https://im.vongcloud.com/_crabot/kroki/mermaid/png')
+    await runSendWithKroki('https://kroki.io')
+
+    expect(seenKrokiAuth).toEqual([
+      { url: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png', auth: 'Bearer as-secret-token' },
+      { url: 'https://kroki.io/mermaid/png', auth: null },
+    ])
   })
 })

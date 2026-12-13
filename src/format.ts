@@ -8,6 +8,7 @@ const DEFAULT_MAX_CHUNK_CHARS = 16_000
 
 export interface FormatRenderOptions {
   krokiUrl?: string
+  krokiAuthToken?: string
   uploadMedia?: (bytes: Buffer, contentType: string, filename: string) => Promise<{ content_uri: string }>
   fetchImpl?: typeof globalThis.fetch
   mentions?: OutboundMentionInput[]
@@ -83,11 +84,16 @@ async function renderMermaidViaKroki(
   source: string,
   krokiUrl: string,
   fetchImpl: typeof globalThis.fetch,
+  krokiAuthToken?: string,
 ): Promise<Buffer> {
   const endpoint = resolveKrokiMermaidEndpoint(krokiUrl)
+  const headers: Record<string, string> = { 'Content-Type': 'text/plain; charset=utf-8' }
+  if (krokiAuthToken) {
+    headers.Authorization = `Bearer ${krokiAuthToken}`
+  }
   const response = await fetchImpl(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    headers,
     body: source,
     signal: AbortSignal.timeout(10_000),
   })
@@ -173,7 +179,7 @@ export async function renderMatrixMessage(
       let replacement = `<pre><code class="language-mermaid">${escapeHtml(block.source)}\n</code></pre>`
       if (canRender) {
         try {
-          const png = await renderMermaidViaKroki(block.source, options.krokiUrl!, fetchImpl)
+          const png = await renderMermaidViaKroki(block.source, options.krokiUrl!, fetchImpl, options.krokiAuthToken)
           const { content_uri } = await options.uploadMedia!(png, 'image/png', `mermaid-${mermaidRenderedCount + 1}.png`)
           replacement =
             `<p><img src="${escapeHtml(content_uri)}" alt="Mermaid diagram" /></p>` +
