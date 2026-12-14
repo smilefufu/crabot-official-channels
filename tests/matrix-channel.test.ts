@@ -69,6 +69,46 @@ describe('MatrixChannel & Cordis host integration', () => {
     expect(ctx.crabotChannels.size).toBe(0)
   })
 
+  it('dispatches channel events via awaited ctx.parallel with structuredClone when available', async () => {
+    const dir = makeTempDir()
+    const api = new MockMatrixApi()
+    const parallelCalls: Array<{ name: string; event: Event }> = []
+    const emitCalls: unknown[] = []
+    const disposers: Array<() => Promise<void>> = []
+    let parallelResolved = false
+
+    const ctx: ChannelPluginContext = {
+      crabotChannels: new Map<string, ChannelService>(),
+      async effect(cb) {
+        disposers.push(await cb())
+      },
+      async parallel(eventName, event) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+        parallelResolved = true
+        parallelCalls.push({ name: eventName, event: event as Event })
+      },
+      emit(eventName, event) {
+        emitCalls.push({ eventName, event })
+      },
+    }
+
+    await mountMatrixChannel(
+      ctx,
+      { module_id: 'channel-matrix', port: 18105, data_dir: dir, env: BASE_ENV },
+      { api },
+    )
+
+    const svc = ctx.crabotChannels.get('channel-matrix')!
+    await svc.methods.sync_sessions({})
+    expect(parallelResolved).toBe(true)
+    expect(emitCalls).toHaveLength(0)
+    expect(parallelCalls.some(c => c.name === 'crabot/channel-event' && c.event.type === 'channel.session_changed')).toBe(true)
+
+    while (disposers.length > 0) {
+      await disposers.pop()!()
+    }
+  })
+
   it('auto-joins direct invites, allows multi-agent @mentions, respects hot-reloaded only_respond_to_mentions, and drops self-echo', async () => {
     const dir = makeTempDir()
     const api = new MockMatrixApi()

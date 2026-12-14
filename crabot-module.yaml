@@ -53,7 +53,7 @@ config_schema:
     MATRIX_KROKI_URL:
       type: string
       title: Kroki Mermaid 渲染地址（可选）
-      description: 如 http://127.0.0.1:18007 或 https://im-kroki/；留空则原样发送 Mermaid 代码块
+      description: 远程接入填 https://im.vongcloud.com/_crabot/kroki/mermaid/png（同源自动鉴权），同机填 http://127.0.0.1:18007；留空则原样发送 Mermaid 代码块
       x-runtime-path: rendering.kroki_url
     MATRIX_OUTLINE_URL:
       type: string

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 /**
- * Crabot Channel Protocol v0.1.10 / CordisChannelHost (host_api: 1) wire contracts.
+ * Crabot Channel Protocol v0.1.12 / CordisChannelHost (host_api: 1) wire contracts.
  *
  * When adopted into the Crabot monorepo, `ChannelRpcError` can be replaced with:
  *   export { RpcError as ChannelRpcError } from 'crabot-shared'
@@ -255,6 +255,7 @@ export interface ChannelService {
 export interface ChannelPluginContext {
   crabotChannels: Map<string, ChannelService>
   effect(callback: () => Promise<() => Promise<void>>): unknown
+  parallel?(event: string, ...args: unknown[]): Promise<void> | void
   emit?(event: string, ...args: unknown[]): unknown
 }
 

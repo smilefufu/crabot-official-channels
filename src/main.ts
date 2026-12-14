@@ -40,7 +40,15 @@ export async function mountMatrixChannel(
   }
   const channel = new MatrixChannel(config, {
     ...deps,
-    publishEvent: deps?.publishEvent ?? (event => ctx.emit?.('crabot/channel-event', event) as Promise<void> | void),
+    publishEvent:
+      deps?.publishEvent ??
+      (event => {
+        const cloned = structuredClone(event)
+        if (typeof ctx.parallel === 'function') {
+          return ctx.parallel('crabot/channel-event', cloned)
+        }
+        return ctx.emit?.('crabot/channel-event', cloned) as Promise<void> | void
+      }),
   })
   const service = channel.channelService()
   await ctx.effect(async () => {
