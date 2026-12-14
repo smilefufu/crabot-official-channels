@@ -1,6 +1,7 @@
 import type {
   MatrixApi,
   MatrixJoinedMemberInfo,
+  MatrixRelationsResponse,
   MatrixRoomEvent,
   MatrixRoomMessagesResponse,
   MatrixSyncResponse,
@@ -26,6 +27,7 @@ export class MockMatrixApi implements MatrixApi {
   ])
   events = new Map<string, MatrixRoomEvent>()
   roomMessages: Record<string, MatrixRoomMessagesResponse> = {}
+  eventRelations: Record<string, MatrixRelationsResponse> = {}
   directData: Record<string, string[]> = {}
   profiles = new Map<string, MatrixUserProfile>([
     ['@alice:im.vongcloud.com', { displayname: 'Alice' }],
@@ -118,6 +120,15 @@ export class MockMatrixApi implements MatrixApi {
     const ev = this.events.get(`${roomId}\0${eventId}`)
     if (!ev) throw new ChannelRpcError('NOT_FOUND', `Event ${eventId} not found`)
     return ev
+  }
+  async getEventRelations(
+    roomId: string,
+    eventId: string,
+    relType: string,
+    _params?: { from?: string; dir?: 'b' | 'f'; limit?: number },
+    _signal?: AbortSignal,
+  ): Promise<MatrixRelationsResponse> {
+    return this.eventRelations[`${roomId}\0${eventId}\0${relType}`] ?? { chunk: [] }
   }
   async createDirectRoom(targetUserId: string): Promise<{ room_id: string }> {
     const roomId = `!dm_${this.seq++}:im.vongcloud.com`

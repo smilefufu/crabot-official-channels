@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { ConfigStore } from './config.js'
-import { buildMessageFeatures, extractRelation, stripMatrixReplyFallback } from './event-mapper.js'
+import { buildMessageFeatures, detectMentionBot, extractRelation, stripMatrixReplyFallback } from './event-mapper.js'
 import { renderMatrixMessage, splitMarkdownChunks } from './format.js'
-import { queryRoomHistory, querySingleMessage, type HistoryContentProjector } from './history.js'
+import { parseOptionalMatrixThreadId, queryRoomHistory, querySingleMessage, type HistoryContentProjector } from './history.js'
 import {
   extractLocalpart,
   MatrixClient,
@@ -112,9 +112,12 @@ export class MatrixChannel {
   private readonly fetchImpl: typeof globalThis.fetch
   private readonly onWarn: (message: string) => void
 
+  private static readonly THREAD_PARTICIPATION_CACHE_MAX = 2000
+  private static readonly COLD_THREAD_CHECK_TIMEOUT_MS = 3000
   private readonly displayNames = new Map<string, string>()
   private readonly seenEvents = new Set<string>()
   private readonly joiningRooms = new Set<string>()
+  private readonly participatedThreads = new Map<string, boolean>()
   private pending: Promise<unknown> = Promise.resolve()
   private queued = 0
   private accepting = true
@@ -432,8 +435,13 @@ export class MatrixChannel {
     }
 
     const features = buildMessageFeatures(raw, relation, this.api.botUserId, replyTargetSender)
+    if (type === 'group' && relation.threadId && features.is_mention_crab) {
+      this.rememberThreadParticipation(`${roomId}:${relation.threadId}`, true)
+    }
     if (type === 'group' && onlyMentions && !features.is_mention_crab) {
-      return
+      if (!relation.threadId) return
+      const participated = await this.hasParticipatedInThread(roomId, relation.threadId, existingSession)
+      if (!participated) return
     }
 
     const title = await this.resolveRoomTitle(roomId, type, type === 'private' ? event.sender : undefined)
@@ -486,13 +494,85 @@ export class MatrixChannel {
     })
   }
 
+  private getCachedThreadParticipation(key: string): boolean | undefined {
+    if (!this.participatedThreads.has(key)) return undefined
+    const value = this.participatedThreads.get(key)!
+    this.participatedThreads.delete(key)
+    this.participatedThreads.set(key, value)
+    return value
+  }
+
+  private rememberThreadParticipation(key: string, participated: boolean): void {
+    if (this.participatedThreads.has(key)) this.participatedThreads.delete(key)
+    else if (this.participatedThreads.size >= MatrixChannel.THREAD_PARTICIPATION_CACHE_MAX) {
+      const oldest = this.participatedThreads.keys().next().value
+      if (oldest !== undefined) this.participatedThreads.delete(oldest)
+    }
+    this.participatedThreads.set(key, participated)
+  }
+
+  private async hasParticipatedInThread(
+    roomId: string,
+    threadId: string,
+    existingSession?: Session,
+  ): Promise<boolean> {
+    const cacheKey = `${roomId}:${threadId}`
+    const cached = this.getCachedThreadParticipation(cacheKey)
+    if (cached !== undefined) return cached
+
+    if (existingSession) {
+      const local = this.store.messages(existingSession.id, this.settings.value.cache)
+      const hit = local.some(m => {
+        const sameThread = String(m.features?.thread_id ?? '') === threadId || m.platform_message_id === threadId
+        if (!sameThread) return false
+        return m.sender.platform_user_id === this.api.botUserId || m.features?.is_mention_crab === true
+      })
+      if (hit) {
+        this.rememberThreadParticipation(cacheKey, true)
+        return true
+      }
+    }
+
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort()
+          reject(new Error('cold thread participation check timed out'))
+        }, MatrixChannel.COLD_THREAD_CHECK_TIMEOUT_MS)
+      })
+      const fetchPromise = Promise.all([
+        this.api.getEventRelations(roomId, threadId, 'm.thread', { dir: 'b', limit: 50 }, controller.signal),
+        this.api.getEvent(roomId, threadId, controller.signal).catch(() => undefined),
+      ])
+      fetchPromise.catch(() => {})
+      const [relations, rootEvent] = await Promise.race([fetchPromise, timeoutPromise])
+      const candidates = [...(relations.chunk ?? []), ...(rootEvent ? [rootEvent] : [])]
+      const participated = candidates.some(ev => {
+        if (ev.sender === this.api.botUserId) return true
+        if (ev.type !== 'm.room.message') return false
+        return detectMentionBot((ev.content ?? {}) as MatrixMessageContent, this.api.botUserId)
+      })
+      this.rememberThreadParticipation(cacheKey, participated)
+      return participated
+    } catch (error) {
+      this.onWarn(
+        `cold thread participation check failed for ${cacheKey}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   private buildRelatesTo(
     features: SendMessageParams['features'],
     isFirstChunk: boolean,
+    threadId?: string,
   ): Record<string, unknown> | undefined {
     const replyId = features?.quote_message_id ?? features?.reply_to_message_id
-    if (features?.thread_id) {
-      const threadId = String(features.thread_id)
+    if (threadId) {
       if (isFirstChunk && replyId) {
         return {
           rel_type: 'm.thread',
@@ -504,7 +584,8 @@ export class MatrixChannel {
       return {
         rel_type: 'm.thread',
         event_id: threadId,
-        ...(replyId ? { is_falling_back: true, 'm.in_reply_to': { event_id: replyId } } : {}),
+        is_falling_back: true,
+        'm.in_reply_to': { event_id: threadId },
       }
     }
     if (isFirstChunk && replyId) {
@@ -520,8 +601,34 @@ export class MatrixChannel {
     const session = this.store.session(params.session_id)
     const targetRoomId = params.features?.native_channel_id || session.platform_session_id
     const { content, features } = params
+    const threadId = parseOptionalMatrixThreadId(features?.thread_id)
+    const replyId = features?.quote_message_id ?? features?.reply_to_message_id
     const sentIds: string[] = []
     let lastEventId = ''
+
+    const recordOutbound = (eventId: string, storedContent: MessageContent, isFirst: boolean) => {
+      this.store.appendMessage(
+        session.id,
+        {
+          platform_message_id: eventId,
+          sender: {
+            platform_user_id: this.api.botUserId,
+            platform_display_name: this.settings.value.credentials.display_name,
+          },
+          content: storedContent,
+          features: {
+            is_mention_crab: false,
+            ...(isFirst && replyId ? { quote_message_id: replyId } : {}),
+            ...(threadId ? { thread_id: threadId } : {}),
+          },
+          platform_timestamp: generateTimestamp(),
+        },
+        this.settings.value.cache,
+      )
+      if (threadId && !this.store.isDirectRoom(targetRoomId)) {
+        this.rememberThreadParticipation(`${targetRoomId}:${threadId}`, true)
+      }
+    }
 
     const text = typeof content.text === 'string' ? content.text : ''
     if (text.trim().length > 0 || (!content.file_path && (!content.media || content.media.length === 0))) {
@@ -540,7 +647,8 @@ export class MatrixChannel {
             mentions: i === 0 ? features?.mentions : undefined,
             onWarn: this.onWarn,
           })
-          const relatesTo = this.buildRelatesTo(features, i === 0)
+          const isFirst = sentIds.length === 0
+          const relatesTo = this.buildRelatesTo(features, isFirst, threadId)
           const eventContent: Record<string, unknown> = {
             msgtype: 'm.text',
             body: rendered.body,
@@ -554,20 +662,7 @@ export class MatrixChannel {
           const { event_id } = await this.api.sendEvent(targetRoomId, 'm.room.message', eventContent)
           lastEventId = event_id
           sentIds.push(event_id)
-          this.store.appendMessage(
-            session.id,
-            {
-              platform_message_id: event_id,
-              sender: {
-                platform_user_id: this.api.botUserId,
-                platform_display_name: this.settings.value.credentials.display_name,
-              },
-              content: { type: 'text', text: rendered.body },
-              features: { is_mention_crab: false },
-              platform_timestamp: generateTimestamp(),
-            },
-            this.settings.value.cache,
-          )
+          recordOutbound(event_id, { type: 'text', text: rendered.body }, isFirst)
         } catch (error) {
           if (sentIds.length > 0) {
             const msg = error instanceof Error ? error.message : String(error)
@@ -610,7 +705,8 @@ export class MatrixChannel {
         isImage = prepared.isImage
       }
 
-      const relatesTo = this.buildRelatesTo(features, sentIds.length === 0)
+      const isFirst = sentIds.length === 0
+      const relatesTo = this.buildRelatesTo(features, isFirst, threadId)
       const mediaEvent: Record<string, unknown> = {
         msgtype: isImage ? 'm.image' : 'm.file',
         body: filename,
@@ -627,6 +723,16 @@ export class MatrixChannel {
         const { event_id } = await this.api.sendEvent(targetRoomId, 'm.room.message', mediaEvent)
         lastEventId = event_id
         sentIds.push(event_id)
+        recordOutbound(
+          event_id,
+          {
+            type: isImage ? 'image' : 'file',
+            filename,
+            mime_type: mimeType,
+            ...(typeof size === 'number' ? { size } : {}),
+          },
+          isFirst,
+        )
       } catch (error) {
         if (sentIds.length > 0) {
           const msg = error instanceof Error ? error.message : String(error)
@@ -641,6 +747,7 @@ export class MatrixChannel {
 
     return {
       platform_message_id: lastEventId,
+      ...(threadId ? { thread_id: threadId } : {}),
       sent_at: generateTimestamp(),
       ...(sentIds.length > 1 ? { sent_platform_message_ids: sentIds } : {}),
     }

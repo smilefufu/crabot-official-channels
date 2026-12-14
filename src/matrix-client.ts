@@ -67,6 +67,12 @@ export interface MatrixRoomMessagesResponse {
   state?: MatrixRoomEvent[]
 }
 
+export interface MatrixRelationsResponse {
+  chunk: MatrixRoomEvent[]
+  next_batch?: string
+  prev_batch?: string
+}
+
 export interface MatrixUserProfile {
   displayname?: string
   avatar_url?: string
@@ -106,6 +112,13 @@ export interface MatrixApi {
     signal?: AbortSignal,
   ): Promise<MatrixRoomMessagesResponse>
   getEvent(roomId: string, eventId: string, signal?: AbortSignal): Promise<MatrixRoomEvent>
+  getEventRelations(
+    roomId: string,
+    eventId: string,
+    relType: string,
+    params?: { from?: string; dir?: 'b' | 'f'; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<MatrixRelationsResponse>
   createDirectRoom(targetUserId: string): Promise<{ room_id: string }>
   getDirectAccountData(): Promise<Record<string, string[]>>
   setDirectAccountData(data: Record<string, string[]>): Promise<void>
@@ -423,6 +436,33 @@ export class MatrixClient implements MatrixApi {
       { signal },
     )
     return res!
+  }
+
+  async getEventRelations(
+    roomId: string,
+    eventId: string,
+    relType: string,
+    params?: { from?: string; dir?: 'b' | 'f'; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<MatrixRelationsResponse> {
+    const res = await this.requestJson<MatrixRelationsResponse>(
+      'GET',
+      `/_matrix/client/v1/rooms/${encodeURIComponent(roomId)}/relations/${encodeURIComponent(eventId)}/${encodeURIComponent(relType)}`,
+      {
+        query: {
+          dir: params?.dir,
+          limit: params?.limit,
+          from: params?.from,
+        },
+        signal,
+        timeoutMs: 8_000,
+      },
+    )
+    return {
+      chunk: res?.chunk ?? [],
+      ...(res?.next_batch ? { next_batch: res.next_batch } : {}),
+      ...(res?.prev_batch ? { prev_batch: res.prev_batch } : {}),
+    }
   }
 
   async createDirectRoom(targetUserId: string): Promise<{ room_id: string }> {

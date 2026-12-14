@@ -15,6 +15,7 @@ function makeTempDir() {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
   }
@@ -349,5 +350,498 @@ describe('MatrixChannel & Cordis host integration', () => {
       { url: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png', auth: 'Bearer as-secret-token' },
       { url: 'https://kroki.io/mermaid/png', auth: null },
     ])
+  })
+
+  it('sends MSC3440-compliant m.thread relations across split text and media, caches thread_id locally, and validates thread_id', async () => {
+    const dir = makeTempDir()
+    const api = new MockMatrixApi()
+    const channel = new MatrixChannel(
+      { module_id: 'channel-matrix', port: 18104, data_dir: dir, env: BASE_ENV },
+      { api },
+    )
+    await channel.start()
+    const svc = channel.channelService()
+    await svc.methods.sync_sessions({})
+    const sessionId = ((await svc.methods.get_sessions({})) as { items: Array<{ id: string }> }).items[0].id
+
+    const mediaPath = path.join(dir, 'report.txt')
+    fs.writeFileSync(mediaPath, 'thread artifact')
+
+    // 1. thread_id without quote across >16k multi-chunk text + attachment
+    const longText = `${'a'.repeat(10_000)}\n\n${'b'.repeat(10_000)}`
+    const threadRes = (await svc.methods.send_message({
+      session_id: sessionId,
+      content: { type: 'file', text: longText, file_path: mediaPath },
+      features: { thread_id: '$thread_a' },
+    })) as { platform_message_id: string; thread_id?: string; sent_platform_message_ids?: string[] }
+
+    expect(threadRes.thread_id).toBe('$thread_a')
+    expect(threadRes.sent_platform_message_ids?.length).toBeGreaterThanOrEqual(3)
+    expect(api.sentEvents).toHaveLength(threadRes.sent_platform_message_ids!.length)
+
+    for (const ev of api.sentEvents) {
+      expect(ev.content['m.relates_to']).toEqual({
+        rel_type: 'm.thread',
+        event_id: '$thread_a',
+        is_falling_back: true,
+        'm.in_reply_to': { event_id: '$thread_a' },
+      })
+    }
+
+    // Both text chunks and media event are stored locally with features.thread_id
+    const stored = (channel as any).store.messages(sessionId, { max_days: 30, max_messages_per_session: 1000 })
+    for (const sentId of threadRes.sent_platform_message_ids!) {
+      expect(stored.find((m: any) => m.platform_message_id === sentId)?.features.thread_id).toBe('$thread_a')
+    }
+
+    // 2. thread_id + quote_message_id: chunk 0 sets is_falling_back=false targeting quote, subsequent chunks/media fall back to thread root
+    api.sentEvents.length = 0
+    const combinedRes = (await svc.methods.send_message({
+      session_id: sessionId,
+      content: { type: 'file', text: longText, file_path: mediaPath },
+      features: { thread_id: '$thread_b', quote_message_id: '$sub_msg' },
+    })) as { thread_id?: string }
+    expect(combinedRes.thread_id).toBe('$thread_b')
+    expect(api.sentEvents[0].content['m.relates_to']).toEqual({
+      rel_type: 'm.thread',
+      event_id: '$thread_b',
+      is_falling_back: false,
+      'm.in_reply_to': { event_id: '$sub_msg' },
+    })
+    for (const ev of api.sentEvents.slice(1)) {
+      expect(ev.content['m.relates_to']).toEqual({
+        rel_type: 'm.thread',
+        event_id: '$thread_b',
+        is_falling_back: true,
+        'm.in_reply_to': { event_id: '$thread_b' },
+      })
+    }
+
+    // 3. Invalid thread_id rejects with INVALID_ARGUMENT before any API calls
+    api.sentEvents.length = 0
+    for (const bad of ['', '   ']) {
+      await expect(
+        svc.methods.send_message({
+          session_id: sessionId,
+          content: { type: 'text', text: 'bad' },
+          features: { thread_id: bad },
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    }
+    expect(api.sentEvents).toHaveLength(0)
+
+    await channel.stop()
+  })
+
+  it('enforces D2 3-tier participation gate across Tier 1 cache, Tier 2 restart store, Tier 3 cold relations/root, negative cache flip, and 3s abort timeout', async () => {
+    const dir = makeTempDir()
+    const api = new MockMatrixApi()
+    const events: Event[] = []
+    const warnings: string[] = []
+    const now = Date.now() - 60_000
+    const createChannel = (customEvents = events) =>
+      new MatrixChannel(
+        { module_id: 'channel-matrix', port: 18105, data_dir: dir, env: BASE_ENV },
+        {
+          api,
+          publishEvent: ev => {
+            customEvents.push(ev)
+          },
+          onWarn: msg => {
+            warnings.push(msg)
+          },
+        },
+      )
+
+    const ch = createChannel()
+    await ch.start()
+    const svc = ch.channelService()
+    await svc.methods.sync_sessions({})
+    const sessionId = ((await svc.methods.get_sessions({})) as { items: Array<{ id: string }> }).items[0].id
+
+    const relationsSpy = vi.spyOn(api, 'getEventRelations')
+    const getEventSpy = vi.spyOn(api, 'getEvent')
+
+    // 1. Non-thread unmentioned message dropped without cold check
+    await ch.processSyncResponse({
+      next_batch: 'b_gate_1',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$noise_main',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 1000,
+                  content: { msgtype: 'm.text', body: 'main chat chatter' },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    expect(events.filter(e => e.type === 'channel.message_received')).toHaveLength(0)
+    expect(relationsSpy).not.toHaveBeenCalled()
+
+    // 2. Inbound @bot in thread $t_tier1 -> follow-up without @bot admitted via Tier 1 memory cache (is_mention_crab=false)
+    await ch.processSyncResponse({
+      next_batch: 'b_gate_2',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$t1_ping',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 2000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: '@crabot-dev please review',
+                    'm.mentions': { user_ids: ['@crabot-dev:im.vongcloud.com'] },
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_tier1', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_tier1' } },
+                  },
+                },
+                {
+                  event_id: '$t1_follow',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 3000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'here are the extra logs',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_tier1', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_tier1' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    let msgs = events.filter(e => e.type === 'channel.message_received').map(e => (e.payload as any).message)
+    expect(msgs).toHaveLength(2)
+    expect(msgs[1].features).toMatchObject({ thread_id: '$t_tier1', is_mention_crab: false })
+    expect(relationsSpy).not.toHaveBeenCalled()
+
+    // 3. Tier 2 local store across restart:
+    //    (a) root event @bot without thread relation ($t_root_sym)
+    //    (b) outbound media-only send_message into $t_media_out
+    await ch.processSyncResponse({
+      next_batch: 'b_gate_3',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$t_root_sym',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 4000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: '@crabot-dev track this',
+                    'm.mentions': { user_ids: ['@crabot-dev:im.vongcloud.com'] },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    const picPath = path.join(dir, 'diag.png')
+    fs.writeFileSync(picPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    await svc.methods.send_message({
+      session_id: sessionId,
+      content: { type: 'image', file_path: picPath },
+      features: { thread_id: '$t_media_out' },
+    })
+    await ch.stop()
+
+    const restartedEvents: Event[] = []
+    const restarted = createChannel(restartedEvents)
+    await restarted.start()
+    relationsSpy.mockClear()
+    await restarted.processSyncResponse({
+      next_batch: 'b_gate_4',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$follow_root_sym',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 5000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'follow-up on root ping',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_root_sym', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_root_sym' } },
+                  },
+                },
+                {
+                  event_id: '$follow_media_out',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 6000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'follow-up after bot media',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_media_out', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_media_out' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    expect(restartedEvents.filter(e => e.type === 'channel.message_received')).toHaveLength(2)
+    expect(relationsSpy).not.toHaveBeenCalled()
+
+    // 4. Tier 3 cold checks: (a) bot reply in relations, (b) root @bot via getEvent
+    api.eventRelations[`!group1:im.vongcloud.com\0$t_cold_reply\0m.thread`] = {
+      chunk: [
+        {
+          event_id: '$bot_prev',
+          type: 'm.room.message',
+          sender: '@crabot-dev:im.vongcloud.com',
+          origin_server_ts: now + 7000,
+          content: { msgtype: 'm.text', body: 'bot joined earlier' },
+        },
+      ],
+    }
+    api.events.set(`!group1:im.vongcloud.com\0$t_cold_root`, {
+      event_id: '$t_cold_root',
+      type: 'm.room.message',
+      sender: '@alice:im.vongcloud.com',
+      origin_server_ts: now + 7500,
+      content: {
+        msgtype: 'm.text',
+        body: '@crabot-dev initial root ping',
+        'm.mentions': { user_ids: ['@crabot-dev:im.vongcloud.com'] },
+      },
+    })
+    await restarted.processSyncResponse({
+      next_batch: 'b_gate_5',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$cold_follow_1',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 8000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'cold reply match',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_cold_reply', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_cold_reply' } },
+                  },
+                },
+                {
+                  event_id: '$cold_follow_2',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 9000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'cold root mention match',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_cold_root', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_cold_root' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    expect(restartedEvents.filter(e => e.type === 'channel.message_received')).toHaveLength(4)
+
+    // 5. Negative cache + flip via inbound @bot and outbound send_message
+    relationsSpy.mockClear()
+    await restarted.processSyncResponse({
+      next_batch: 'b_gate_6',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$neg_1',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 10_000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'stranger 1',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_neg', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_neg' } },
+                  },
+                },
+                {
+                  event_id: '$neg_2',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 11_000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'stranger 2',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_neg', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_neg' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    expect(restartedEvents.filter(e => e.type === 'channel.message_received')).toHaveLength(4)
+    expect(relationsSpy.mock.calls.filter(c => c[1] === '$t_neg')).toHaveLength(1)
+
+    const restartedSvc = restarted.channelService()
+    await restartedSvc.methods.send_message({
+      session_id: sessionId,
+      content: { type: 'text', text: 'bot joining $t_neg' },
+      features: { thread_id: '$t_neg' },
+    })
+    await restarted.processSyncResponse({
+      next_batch: 'b_gate_7',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$neg_after_send',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 12_000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'now admitted',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_neg', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_neg' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    expect(restartedEvents.filter(e => e.type === 'channel.message_received')).toHaveLength(5)
+
+    // 5b. Negative cache flip via @bot inbound mention + RPC get_history(thread_id)
+    relationsSpy.mockClear()
+    await restarted.processSyncResponse({
+      next_batch: 'b_gate_7b',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$neg_in_1',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 12_100,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'stranger before ping',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_neg_in', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_neg_in' } },
+                  },
+                },
+                {
+                  event_id: '$neg_in_ping',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 12_200,
+                  content: {
+                    msgtype: 'm.text',
+                    body: '@crabot-dev chime in',
+                    'm.mentions': { user_ids: ['@crabot-dev:im.vongcloud.com'] },
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_neg_in', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_neg_in' } },
+                  },
+                },
+                {
+                  event_id: '$neg_in_after',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 12_300,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'follow-up after inbound ping',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_neg_in', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_neg_in' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    expect(relationsSpy.mock.calls.filter(c => c[1] === '$t_neg_in')).toHaveLength(1)
+    expect(restartedEvents.filter(e => e.type === 'channel.message_received')).toHaveLength(7)
+
+    const rpcHist = (await restartedSvc.methods.get_history({
+      session_id: sessionId,
+      thread_id: '$t_cold_reply',
+    })) as { items: Array<{ platform_message_id: string }> }
+    expect(rpcHist.items.map(m => m.platform_message_id)).toContain('$bot_prev')
+
+    // 6. 3s timeout fails closed, aborts AbortSignal, and does not crash
+    vi.useFakeTimers()
+    let capturedSignal: AbortSignal | undefined
+    let markColdStarted!: () => void
+    const coldCheckStarted = new Promise<void>(resolve => { markColdStarted = resolve })
+    relationsSpy.mockImplementationOnce((_room, _ev, _rel, _params, signal) => {
+      capturedSignal = signal
+      markColdStarted()
+      return new Promise(() => {})
+    })
+    getEventSpy.mockImplementationOnce((_room, _ev, signal) => new Promise(() => {
+      void signal
+    }))
+
+    const pending = restarted.processSyncResponse({
+      next_batch: 'b_gate_timeout',
+      rooms: {
+        join: {
+          '!group1:im.vongcloud.com': {
+            timeline: {
+              events: [
+                {
+                  event_id: '$timeout_follow',
+                  type: 'm.room.message',
+                  sender: '@alice:im.vongcloud.com',
+                  origin_server_ts: now + 13_000,
+                  content: {
+                    msgtype: 'm.text',
+                    body: 'timeout thread follow',
+                    'm.relates_to': { rel_type: 'm.thread', event_id: '$t_timeout', is_falling_back: true, 'm.in_reply_to': { event_id: '$t_timeout' } },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    }, false)
+    await coldCheckStarted
+    await vi.advanceTimersByTimeAsync(3100)
+    await pending
+
+    expect(capturedSignal?.aborted).toBe(true)
+    expect(restartedEvents.filter(e => e.type === 'channel.message_received')).toHaveLength(7)
+    expect(warnings.some(w => w.includes('cold thread participation check failed'))).toBe(true)
+    vi.useRealTimers()
+    await restarted.stop()
   })
 })

@@ -186,6 +186,7 @@ export interface SendMessageParams {
 
 export interface SendMessageResult {
   platform_message_id: string
+  thread_id?: string
   sent_at: string
   partial_success?: boolean
   sent_platform_message_ids?: string[]
@@ -232,6 +233,7 @@ export interface PaginatedResult<T> {
 
 export interface GetHistoryParams {
   session_id: SessionId
+  thread_id?: string
   time_range?: TimeRange
   keyword?: string
   limit?: number
