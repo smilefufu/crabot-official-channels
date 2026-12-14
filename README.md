@@ -6,10 +6,10 @@
 
 ## 核心特性
 
-1. **Appservice 虚拟账号托管与多 Agent 互 `@`**
-   - 基于 `as_token` + `?user_id=` 伪装，无需维护 MAS 短效 OIDC Token，无需公网回调 URL；
-   - 启动自动注册命名空间内账号（如 `@crabot-dev:im.vongcloud.com`）并校验 `whoami`；
-   - 仅丢弃本 Bot 自身回显，允许同一群内多个 `@crabot-*` Agent 互相 `@` 并保留 `m.mentions`；
+1. **一键企业 SSO 授权 + 单 Bot 独立凭据隔离（v0.1.1 新增，也兼容 Appservice `as_token`）**
+   - 实现 `onboarding_methods`（`dist/onboard.js`）：点击「一键企业登录授权」即可通过 Authentik SSO 跳转授权，自动向 MAS 签发仅归属于本人的 Bot 账号（`@bot-<员工>-<随机>:im.vongcloud.com`）与独立 Personal Access Token（`MATRIX_ACCESS_TOKEN`），互不越权且可在 `https://im.vongcloud.com/_crabot/bots` 查看归属与随时吊销；
+   - 同时保留 Appservice `MATRIX_AS_TOKEN` + `?user_id=` 兼容模式，无需维护短效 OIDC 刷新；
+   - 仅丢弃本 Bot 自身回显，允许同一群内多个 Crabot Agent 互相 `@` 并保留 `m.mentions`；
    - 群聊默认 `only_respond_to_mentions = true`（支持 `update_config` 热更新），真实提及（`m.mentions.user_ids` / `matrix.to` 链接）或回复本 Bot 消息均触发；群内 Thread 支持 D2 三层跟帖放行（内存 LRU 缓存 → 30 天本地缓存 → 3 秒远端 `/relations/.../m.thread` 冷校验）；私聊无需 `@`；收到 `is_direct` 邀请自动加入并识别为 `private` 会话。
 2. **原生 Markdown + Kroki Mermaid 零 Fork 出站渲染**
    - `marked` v15 安全渲染为 Matrix `org.matrix.custom.html`（完整 GFM 表格、代码块、列表、无属性 `<details><summary>`，过滤 XSS 与危险外链）；
@@ -29,8 +29,9 @@
 | 变量名 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `MATRIX_HOMESERVER_URL` | 是 | - | Matrix Synapse 地址（如 `https://im.vongcloud.com`） |
-| `MATRIX_AS_TOKEN` | 是 | - | `crabot-appservice.yaml` 中的 `as_token` |
-| `MATRIX_BOT_USER_ID` | 是 | - | 命名空间内 Bot 账号（如 `@crabot-dev:im.vongcloud.com`） |
+| `MATRIX_ACCESS_TOKEN` | 二选一（推荐） | `""` | 单 Bot 专属 Token（一键 SSO 授权自动生成，可随时在 `/_crabot/bots` 吊销） |
+| `MATRIX_AS_TOKEN` | 二选一（高级） | `""` | 共享 `crabot-appservice.yaml` `as_token`（管理员高级模式） |
+| `MATRIX_BOT_USER_ID` | 是 | - | Bot Matrix ID（一键授权自动分配 `@bot-...:im.vongcloud.com`） |
 | `MATRIX_BOT_DISPLAY_NAME` | 否 | `Crabot` | Bot 在房间内显示昵称 |
 | `MATRIX_ONLY_RESPOND_TO_MENTIONS` | 否 | `true` | 群聊仅响应 `@本Bot` 或回复（热生效） |
 | `MATRIX_AUTO_JOIN_INVITES` | 否 | `true` | 收到房间邀请自动加入（热生效） |
@@ -63,10 +64,10 @@ pnpm run start:standalone
 
 | 参数 | 推荐值 | 说明 |
 | :--- | :--- | :--- |
-| `MATRIX_HOMESERVER_URL` | `https://im.vongcloud.com` | Matrix Synapse 公网 HTTPS 入口（已放行 Appservice `/register`） |
-| `MATRIX_AS_TOKEN` | 服务器 `/DATA/private-im/.env` 的 `CRABOT_AS_TOKEN` | 请勿提交到 Git 仓库 |
-| `MATRIX_BOT_USER_ID` | `@crabot-dev:im.vongcloud.com` | 必须属于 `crabot-appservice.yaml` 命名空间 |
-| `MATRIX_KROKI_URL` | `https://im.vongcloud.com/_crabot/kroki/mermaid/png` | 同源自动附带 `Bearer <AS_TOKEN>` 鉴权 |
+| `MATRIX_HOMESERVER_URL` | `https://im.vongcloud.com` | Matrix Synapse 公网 HTTPS 入口 |
+| `MATRIX_ACCESS_TOKEN` | 一键企业登录授权自动签发 | 每个 Bot 独立凭据、绑定员工归属；也可到 `https://im.vongcloud.com/_crabot/bots` 查看或吊销 |
+| `MATRIX_BOT_USER_ID` | `@bot-<员工>-<随机>:im.vongcloud.com` | 一键授权自动分配并注册 |
+| `MATRIX_KROKI_URL` | `https://im.vongcloud.com/_crabot/kroki/mermaid/png` | 同源自动附带 `Bearer <Token>` 鉴权 |
 | `MATRIX_OUTLINE_URL` / `API_KEY` | `https://docs.vongcloud.com`（可选） | 启用群聊 `📝` 一键转存 Outline 文档；原生 MCP 端点为 `https://docs.vongcloud.com/mcp` |
 
 已支持的 18 个 RPC 方法（与 Crabot Channel Protocol v0.1.12 一致）：

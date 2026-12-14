@@ -1,8 +1,8 @@
 module_id: channel-matrix
 name: Matrix
-version: 0.1.0
+version: 0.1.1
 module_type: channel
-description: 企业私有化 Matrix (Synapse Appservice) 私聊与群聊渠道，支持 Markdown、Kroki Mermaid 转图、远端历史与 Outline 文档联动
+description: 企业私有化 Matrix 私聊与群聊渠道，支持 Authentik SSO 一键授权创建专属归属 Bot、Markdown/Mermaid 转图、Thread 讨论与 Outline 文档联动
 protocol_version: "0.2.0"
 runtime:
   type: nodejs
@@ -10,31 +10,48 @@ runtime:
 install: corepack pnpm install --frozen-lockfile
 build: corepack pnpm run build
 entry: dist/main.js
+onboarding_methods:
+  - id: sso_oauth
+    name: 一键企业登录授权
+    description: 通过企业 Authentik SSO 登录后自动创建归属于你的 Matrix Bot 并绑定主人身份，无需手工填表
+    type: redirect
+    handler: dist/onboard.js
+    params_schema:
+      type: object
+      properties:
+        homeserver_url:
+          type: string
+          title: 企业 Matrix 地址
+          description: 例如 https://im.vongcloud.com（留空将在打开的页面中填写并记忆）
+        display_name:
+          type: string
+          title: Bot 显示昵称
+          default: "Crabot"
 config_schema:
   type: object
-  required: [MATRIX_HOMESERVER_URL, MATRIX_AS_TOKEN, MATRIX_BOT_USER_ID]
+  required: [MATRIX_HOMESERVER_URL, MATRIX_BOT_USER_ID]
   properties:
     MATRIX_HOMESERVER_URL:
       type: string
       title: Homeserver URL
-      description: Matrix Synapse 访问地址（如 https://im.vongcloud.com 或内网地址），变更后需重启
+      description: Matrix Synapse 访问地址（如 https://im.vongcloud.com），变更后需重启
       x-runtime-path: credentials.homeserver_url
-    MATRIX_AS_TOKEN:
+    MATRIX_ACCESS_TOKEN:
       type: string
-      title: Application Service Token
+      title: Bot 专属 Access Token（推荐）
       format: password
-      description: Synapse crabot-appservice.yaml 中的 as_token，变更后需重启
-      x-runtime-path: credentials.as_token
+      description: 独立 Bot Personal Access Token（通常由一键企业登录授权自动填入，与 AS Token 二选一），变更后需重启
+      x-runtime-path: credentials.access_token
     MATRIX_BOT_USER_ID:
       type: string
       title: Bot Matrix User ID
-      description: 必须在 appservice 命名空间内的虚拟账号，如 @crabot-dev:im.vongcloud.com，变更后需重启
+      description: 如 @bot-zhangsan-xxx:im.vongcloud.com（或共享 Appservice 账号 @crabot-dev:im.vongcloud.com），变更后需重启
       x-runtime-path: credentials.bot_user_id
     MATRIX_BOT_DISPLAY_NAME:
       type: string
       title: Bot 显示名称
       default: "Crabot"
-      description: 虚拟账号在 Matrix 房间内的显示昵称，变更后需重启
+      description: 机器人在 Matrix 房间内的显示昵称，变更后需重启
       x-runtime-path: credentials.display_name
     MATRIX_ONLY_RESPOND_TO_MENTIONS:
       type: string
@@ -55,6 +72,12 @@ config_schema:
       title: Kroki Mermaid 渲染地址（可选）
       description: 远程接入填 https://im.vongcloud.com/_crabot/kroki/mermaid/png（同源自动鉴权），同机填 http://127.0.0.1:18007；留空则原样发送 Mermaid 代码块
       x-runtime-path: rendering.kroki_url
+    MATRIX_AS_TOKEN:
+      type: string
+      title: Application Service Token（管理员高级项）
+      format: password
+      description: 仅共享 Appservice 模式使用；使用个人专属 Bot（Access Token）时请留空，变更后需重启
+      x-runtime-path: credentials.as_token
     MATRIX_OUTLINE_URL:
       type: string
       title: Outline 文档地址（可选）

@@ -884,4 +884,50 @@ describe('MatrixChannel & Cordis host integration', () => {
     vi.useRealTimers()
     await restarted.stop()
   })
+
+  it('skips appservice registration and authenticates Kroki with MATRIX_ACCESS_TOKEN when configured', async () => {
+    const dir = makeTempDir()
+    const api = new MockMatrixApi()
+    api.botUserId = '@bot-alice-999999:im.vongcloud.com'
+    const krokiCalls: Array<{ url: string; auth: string | null }> = []
+    const VALID_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+
+    const channel = new MatrixChannel(
+      {
+        module_id: 'channel-matrix-personal',
+        port: 18112,
+        data_dir: dir,
+        env: {
+          MATRIX_HOMESERVER_URL: 'https://im.vongcloud.com',
+          MATRIX_ACCESS_TOKEN: 'mpt_personal_token',
+          MATRIX_BOT_USER_ID: '@bot-alice-999999:im.vongcloud.com',
+          MATRIX_BOT_DISPLAY_NAME: 'Alice Bot',
+          MATRIX_KROKI_URL: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png',
+        },
+      },
+      {
+        api,
+        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+          krokiCalls.push({ url: String(url), auth: new Headers(init?.headers).get('Authorization') })
+          return new Response(VALID_PNG, { status: 200, headers: { 'Content-Type': 'image/png' } })
+        }) as typeof globalThis.fetch,
+      },
+    )
+
+    await channel.start()
+    expect(api.registeredUsers).toHaveLength(0)
+
+    const svc = channel.channelService()
+    await svc.methods.sync_sessions({})
+    const sessions = (await svc.methods.get_sessions({})) as { items: Array<{ id: string }> }
+    await svc.methods.send_message({
+      session_id: sessions.items[0].id,
+      content: { type: 'text', text: '```mermaid\ngraph LR; A-->B;\n```' },
+    })
+
+    expect(krokiCalls).toEqual([
+      { url: 'https://im.vongcloud.com/_crabot/kroki/mermaid/png', auth: 'Bearer mpt_personal_token' },
+    ])
+    await channel.stop()
+  })
 })

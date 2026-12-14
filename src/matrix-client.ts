@@ -219,24 +219,32 @@ async function readStreamWithLimit(
 export class MatrixClient implements MatrixApi {
   readonly baseUrl: string
   readonly botUserId: string
-  private readonly asToken: string
+  readonly authMode: 'access_token' | 'as_token'
+  private readonly authToken: string
   private readonly fetchImpl: typeof globalThis.fetch
 
   constructor(options: {
     homeserverUrl: string
-    asToken: string
+    asToken?: string
+    accessToken?: string
     botUserId: string
     fetchImpl?: typeof globalThis.fetch
   }) {
+    const accessToken = options.accessToken?.trim() || ''
+    const asToken = options.asToken?.trim() || ''
+    if (!accessToken && !asToken) {
+      throw new ChannelRpcError('INVALID_PARAMS', 'Matrix accessToken 或 asToken 不能为空')
+    }
     this.baseUrl = options.homeserverUrl.replace(/\/+$/, '')
-    this.asToken = options.asToken
+    this.authMode = accessToken ? 'access_token' : 'as_token'
+    this.authToken = accessToken || asToken
     this.botUserId = options.botUserId
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
   }
 
   private buildUrl(endpointPath: string, query?: Record<string, string | number | undefined>, includeUserId = true): string {
     const url = new URL(`${this.baseUrl}${endpointPath}`)
-    if (includeUserId) {
+    if (includeUserId && this.authMode === 'as_token') {
       url.searchParams.set('user_id', this.botUserId)
     }
     if (query) {
@@ -261,7 +269,7 @@ export class MatrixClient implements MatrixApi {
   ): Promise<T | undefined> {
     const signal = options.signal ?? AbortSignal.timeout(options.timeoutMs ?? 15_000)
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.asToken}`,
+      Authorization: `Bearer ${this.authToken}`,
       Accept: 'application/json',
     }
     let bodyText: string | undefined
@@ -301,6 +309,9 @@ export class MatrixClient implements MatrixApi {
   }
 
   async registerAppserviceUser(localpart: string): Promise<void> {
+    if (this.authMode === 'access_token') {
+      return
+    }
     try {
       await this.requestJson('POST', '/_matrix/client/v3/register', {
         includeUserId: false,
@@ -516,7 +527,7 @@ export class MatrixClient implements MatrixApi {
       res = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${this.asToken}`,
+          Authorization: `Bearer ${this.authToken}`,
           'Content-Type': contentType,
         },
         body: new Uint8Array(bytes),
@@ -568,7 +579,7 @@ export class MatrixClient implements MatrixApi {
       try {
         res = await this.fetchImpl(url, {
           method: 'GET',
-          headers: { Authorization: `Bearer ${this.asToken}` },
+          headers: { Authorization: `Bearer ${this.authToken}` },
           signal: timeoutSignal,
         })
       } catch (error) {

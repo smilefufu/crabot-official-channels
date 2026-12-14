@@ -93,6 +93,26 @@ describe('ConfigStore', () => {
     expect(store.value.credentials.as_token).toBe('new-as-token')
   })
 
+  it('supports isolated per-bot MATRIX_ACCESS_TOKEN without as_token and forbids clearing both tokens', () => {
+    const dir = makeTempDir()
+    const store = new ConfigStore(dir, {
+      MATRIX_HOMESERVER_URL: 'https://im.vongcloud.com',
+      MATRIX_ACCESS_TOKEN: 'mpt_personal_bot_secret',
+      MATRIX_BOT_USER_ID: '@bot-alice-abc123:im.vongcloud.com',
+    })
+
+    expect(store.value.credentials.access_token).toBe('mpt_personal_bot_secret')
+    expect(store.value.credentials.as_token).toBe('')
+    expect(store.public().credentials.access_token).toBe('***')
+    expect(store.public().credentials.as_token).toBe('')
+
+    const maskedKeep = store.update({ credentials: { access_token: '***' } })
+    expect(maskedKeep.requires_restart).toBe(false)
+    expect(store.value.credentials.access_token).toBe('mpt_personal_bot_secret')
+
+    expect(() => store.update({ credentials: { access_token: '' } })).toThrowError(/不能同时为空/)
+  })
+
   it('rejects invalid types without mutating live config', () => {
     const dir = makeTempDir()
     const store = new ConfigStore(dir, BASE_ENV)

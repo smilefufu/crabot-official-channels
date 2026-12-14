@@ -4,9 +4,18 @@ import { ChannelRpcError } from './protocol.js'
 
 export interface MatrixCredentialsConfig {
   homeserver_url: string
+  access_token: string
   as_token: string
   bot_user_id: string
   display_name: string
+}
+
+export function activeAuthToken(creds: Pick<MatrixCredentialsConfig, 'access_token' | 'as_token'>): string {
+  return creds.access_token || creds.as_token
+}
+
+export function authMode(creds: Pick<MatrixCredentialsConfig, 'access_token'>): 'access_token' | 'as_token' {
+  return creds.access_token ? 'access_token' : 'as_token'
 }
 
 export interface MatrixGroupConfig {
@@ -41,6 +50,7 @@ export interface MatrixChannelConfig {
 
 const ENV_FIELD_MAP: Record<string, readonly [keyof Omit<MatrixChannelConfig, 'platform' | 'crab_platform_user_id'>, string]> = {
   MATRIX_HOMESERVER_URL: ['credentials', 'homeserver_url'],
+  MATRIX_ACCESS_TOKEN: ['credentials', 'access_token'],
   MATRIX_AS_TOKEN: ['credentials', 'as_token'],
   MATRIX_BOT_USER_ID: ['credentials', 'bot_user_id'],
   MATRIX_BOT_DISPLAY_NAME: ['credentials', 'display_name'],
@@ -115,6 +125,7 @@ export class ConfigStore {
       platform: 'matrix',
       credentials: {
         homeserver_url: '',
+        access_token: '',
         as_token: '',
         bot_user_id: '',
         display_name: 'Crabot',
@@ -152,8 +163,15 @@ export class ConfigStore {
       initial = this.validate(initial, { [section]: { [field]: raw } }, false)
     }
 
-    if (!initial.credentials.homeserver_url || !initial.credentials.as_token || !initial.credentials.bot_user_id) {
-      throw new ChannelRpcError('INVALID_PARAMS', 'MATRIX_HOMESERVER_URL、MATRIX_AS_TOKEN 和 MATRIX_BOT_USER_ID 为必填项')
+    if (
+      !initial.credentials.homeserver_url ||
+      !initial.credentials.bot_user_id ||
+      (!initial.credentials.access_token && !initial.credentials.as_token)
+    ) {
+      throw new ChannelRpcError(
+        'INVALID_PARAMS',
+        'MATRIX_HOMESERVER_URL、MATRIX_BOT_USER_ID 以及 MATRIX_ACCESS_TOKEN（或 MATRIX_AS_TOKEN）为必填项',
+      )
     }
     initial.crab_platform_user_id = initial.credentials.bot_user_id
     this.value = initial
@@ -190,12 +208,12 @@ export class ConfigStore {
         if (section === 'credentials') {
           if (key === 'homeserver_url') {
             next.credentials.homeserver_url = parseHttpUrl(raw, 'homeserver_url', !requireCreds)
-          } else if (key === 'as_token') {
+          } else if (key === 'access_token' || key === 'as_token') {
             if (raw === '***') continue
-            if (typeof raw !== 'string' || !raw.trim()) {
-              throw new ChannelRpcError('INVALID_PARAMS', 'as_token 必须为非空字符串')
+            if (typeof raw !== 'string') {
+              throw new ChannelRpcError('INVALID_PARAMS', `${key} 必须为字符串`)
             }
-            next.credentials.as_token = raw.trim()
+            next.credentials[key] = raw.trim()
           } else if (key === 'bot_user_id') {
             if (typeof raw !== 'string' || !MATRIX_USER_ID_RE.test(raw.trim())) {
               throw new ChannelRpcError('INVALID_PARAMS', 'bot_user_id 须符合 @localpart:server 格式')
@@ -240,12 +258,16 @@ export class ConfigStore {
     ) {
       throw new ChannelRpcError('INVALID_PARAMS', '机器人身份不可与 bot_user_id 不一致')
     }
+    if (requireCreds && !next.credentials.access_token && !next.credentials.as_token) {
+      throw new ChannelRpcError('INVALID_PARAMS', 'access_token 和 as_token 不能同时为空')
+    }
     next.crab_platform_user_id = next.credentials.bot_user_id
     return next
   }
 
   public(): MatrixChannelConfig {
     const masked = structuredClone(this.value)
+    masked.credentials.access_token = masked.credentials.access_token ? '***' : ''
     masked.credentials.as_token = masked.credentials.as_token ? '***' : ''
     masked.outline.api_key = masked.outline.api_key ? '***' : ''
     return masked

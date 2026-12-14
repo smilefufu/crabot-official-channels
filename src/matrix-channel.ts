@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { ConfigStore } from './config.js'
+import { activeAuthToken, ConfigStore } from './config.js'
 import { buildMessageFeatures, detectMentionBot, extractRelation, stripMatrixReplyFallback } from './event-mapper.js'
 import { renderMatrixMessage, splitMarkdownChunks } from './format.js'
 import { parseOptionalMatrixThreadId, queryRoomHistory, querySingleMessage, type HistoryContentProjector } from './history.js'
@@ -136,6 +136,7 @@ export class MatrixChannel {
       deps.api ??
       new MatrixClient({
         homeserverUrl: this.settings.value.credentials.homeserver_url,
+        accessToken: this.settings.value.credentials.access_token,
         asToken: this.settings.value.credentials.as_token,
         botUserId: this.settings.value.credentials.bot_user_id,
         fetchImpl: this.fetchImpl,
@@ -256,9 +257,11 @@ export class MatrixChannel {
   }
 
   private async verifyInstallation(): Promise<void> {
-    const { homeserver_url, bot_user_id, display_name } = this.settings.value.credentials
+    const { homeserver_url, bot_user_id, display_name, access_token } = this.settings.value.credentials
     const localpart = extractLocalpart(bot_user_id)
-    await this.api.registerAppserviceUser(localpart)
+    if (!access_token) {
+      await this.api.registerAppserviceUser(localpart)
+    }
     const me = await this.api.whoami()
     if (me.user_id !== bot_user_id) {
       throw new ChannelRpcError('INVALID_PARAMS', `Matrix whoami 返回 ${me.user_id}，与配置 ${bot_user_id} 不匹配`)
@@ -640,7 +643,7 @@ export class MatrixChannel {
             krokiAuthToken: resolveKrokiAuthToken(
               this.settings.value.rendering.kroki_url,
               this.settings.value.credentials.homeserver_url,
-              this.settings.value.credentials.as_token,
+              activeAuthToken(this.settings.value.credentials),
             ),
             uploadMedia: (bytes, mime, filename) => this.api.uploadMedia(bytes, mime, filename),
             fetchImpl: this.fetchImpl,

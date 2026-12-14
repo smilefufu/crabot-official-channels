@@ -138,4 +138,40 @@ describe('MatrixMedia & MatrixClient media endpoints', () => {
       inhibit_login: true,
     })
   })
+
+  it('uses Bearer auth without ?user_id= and skips appservice register in per-bot accessToken mode', async () => {
+    const requests: Array<{ url: string; auth: string | null }> = []
+    const client = new MatrixClient({
+      homeserverUrl: 'https://im.vongcloud.com',
+      accessToken: 'mpt_bot_only_token',
+      botUserId: '@bot-alice-123456:im.vongcloud.com',
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const s = String(url)
+        requests.push({ url: s, auth: new Headers(init?.headers).get('Authorization') })
+        if (s.includes('/account/whoami')) {
+          return new Response(JSON.stringify({ user_id: '@bot-alice-123456:im.vongcloud.com' }), { status: 200 })
+        }
+        if (s.includes('/sync')) {
+          return new Response(JSON.stringify({ next_batch: 'b1' }), { status: 200 })
+        }
+        if (s.includes('/_matrix/media/v3/upload')) {
+          return new Response(JSON.stringify({ content_uri: 'mxc://im.vongcloud.com/up1' }), { status: 200 })
+        }
+        return new Response(VALID_PNG, { status: 200, headers: { 'Content-Type': 'image/png' } })
+      }) as typeof globalThis.fetch,
+    })
+
+    await client.registerAppserviceUser('bot-alice-123456')
+    expect(requests).toHaveLength(0)
+
+    expect((await client.whoami()).user_id).toBe('@bot-alice-123456:im.vongcloud.com')
+    expect((await client.sync(undefined, 0)).next_batch).toBe('b1')
+    expect((await client.uploadMedia(VALID_PNG, 'image/png', 'a.png')).content_uri).toBe('mxc://im.vongcloud.com/up1')
+    expect((await client.downloadMedia('mxc://im.vongcloud.com/up1', 1024 * 1024)).bytes.equals(VALID_PNG)).toBe(true)
+
+    for (const req of requests) {
+      expect(req.auth).toBe('Bearer mpt_bot_only_token')
+      expect(req.url).not.toContain('user_id=')
+    }
+  })
 })
