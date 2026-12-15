@@ -1,5 +1,10 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createOnboarder, type OnboarderEvent } from '../src/onboard.js'
+
+const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 describe('MatrixSsoOnboarder (one-click Authentik SSO onboarding)', () => {
   const activeOnboarders: Array<{ dispose?: () => Promise<void> }> = []
@@ -218,5 +223,89 @@ describe('MatrixSsoOnboarder (one-click Authentik SSO onboarding)', () => {
     expect(finishRes.authorized_identity?.platform_user_id).toBe('@bob:im.vongcloud.com')
 
     await onboarder.dispose?.()
+  })
+
+  it('declares spec-compliant params_schema in crabot-module.yaml', () => {
+    const yamlText = fs.readFileSync(path.join(PKG_ROOT, 'crabot-module.yaml'), 'utf8')
+    expect(yamlText).toMatch(/^version:\s*0\.1\.2\s*$/m)
+    const block = yamlText.split('onboarding_methods:')[1]?.split('config_schema:')[0] ?? ''
+    expect(block).toContain('params_schema:')
+    expect(block).toContain('type: object')
+    expect(block).toMatch(/required:\s*\n\s*-\s*homeserver_url/)
+    expect(block).toMatch(/homeserver_url:\s*\n\s*type:\s*string\s*\n\s*format:\s*uri/)
+    const displayNameBlock = block.split('display_name:')[1] ?? ''
+    expect(displayNameBlock).not.toMatch(/default:/)
+  })
+
+  it('rejects malformed non-empty homeserver_url on begin() without starting loopback server', async () => {
+    const onboarder = createOnboarder({ pollIntervalMs: 10 })
+    activeOnboarders.push(onboarder)
+    await expect(onboarder.begin({ homeserver_url: 'not-a-valid-url' })).rejects.toThrow(
+      /有效的 http:\/\/ 或 https:\/\/ 企业 Matrix 地址/,
+    )
+    await expect(onboarder.begin({ homeserver_url: 'ftp://im.vongcloud.com' })).rejects.toThrow(
+      /有效的 http:\/\/ 或 https:\/\/ 企业 Matrix 地址/,
+    )
+  })
+
+  it('trims authorized_identity fields, omits blank/malformed identities, and keeps env clean', async () => {
+    let seq = 0
+    const ownerPayloads = [
+      { platform_user_id: '  @carol:im.vongcloud.com  ', platform_display_name: '   ' },
+      { platform_user_id: '  invalid-user-id  ', platform_display_name: 'Broken' },
+    ]
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const s = String(url)
+      if (init?.method === 'POST' && s.endsWith('/sessions')) {
+        const idx = seq++
+        return new Response(
+          JSON.stringify({
+            session_id: `rem-${idx}`,
+            poll_secret: `sec-${idx}`,
+            authorize_url: `https://im.vongcloud.com/_crabot/onboard/authorize?session=rem-${idx}`,
+            expires_at: Date.now() + 60_000,
+          }),
+          { status: 201 },
+        )
+      }
+      if (init?.method === 'GET') {
+        const idx = s.endsWith('rem-0') ? 0 : 1
+        return new Response(
+          JSON.stringify({
+            status: 'approved',
+            credentials: {
+              homeserver_url: 'https://im.vongcloud.com',
+              access_token: `tok-${idx}`,
+              bot_user_id: `@bot-carol-00000${idx}:im.vongcloud.com`,
+              display_name: 'Carol Bot',
+            },
+            owner: ownerPayloads[idx],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    const onboarder = createOnboarder({
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch,
+      pollIntervalMs: 10,
+    })
+    activeOnboarders.push(onboarder)
+
+    const b1 = await onboarder.begin({ homeserver_url: 'https://im.vongcloud.com' })
+    for await (const _ of onboarder.poll(b1.session_id)) {
+      /* drain */
+    }
+    const f1 = await onboarder.finish(b1.session_id)
+    expect(f1.authorized_identity).toEqual({ platform_user_id: '@carol:im.vongcloud.com' })
+    expect('FEISHU_OWNER_OPEN_ID' in f1.env).toBe(false)
+
+    const b2 = await onboarder.begin({ homeserver_url: 'https://im.vongcloud.com' })
+    for await (const _ of onboarder.poll(b2.session_id)) {
+      /* drain */
+    }
+    const f2 = await onboarder.finish(b2.session_id)
+    expect(f2.authorized_identity).toBeUndefined()
   })
 })

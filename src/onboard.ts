@@ -22,6 +22,7 @@ export interface OnboarderFinishResult {
   env: Record<string, string>
   suggested_name?: string
   authorized_identity?: { platform_user_id: string; platform_display_name?: string }
+  scope_grant_url?: string
 }
 
 export interface Onboarder {
@@ -73,6 +74,7 @@ export interface MatrixSsoOnboarderOptions {
 const SESSION_TTL_MS = 10 * 60 * 1000
 const DEFAULT_POLL_INTERVAL_MS = 2000
 const MAX_LOOPBACK_FORM_BYTES = 16 * 1024
+const MATRIX_USER_ID_RE = /^@[^:\s]+:[^:\s]+$/
 
 function normalizeHttpUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
@@ -338,7 +340,11 @@ export class MatrixSsoOnboarder implements Onboarder {
       typeof params?.display_name === 'string' && params.display_name.trim()
         ? params.display_name.trim().slice(0, 48)
         : 'Crabot'
-    const directUrl = normalizeHttpUrl(params?.homeserver_url ?? this.defaultHomeserverUrl)
+    const rawHomeserver = params?.homeserver_url
+    if (typeof rawHomeserver === 'string' && rawHomeserver.trim().length > 0 && !normalizeHttpUrl(rawHomeserver)) {
+      throw new Error('请输入有效的 http:// 或 https:// 企业 Matrix 地址，例如 https://im.vongcloud.com')
+    }
+    const directUrl = normalizeHttpUrl(rawHomeserver ?? this.defaultHomeserverUrl)
     const sessionId = randomUUID()
     const nonce = randomBytes(16).toString('hex')
 
@@ -498,6 +504,14 @@ export class MatrixSsoOnboarder implements Onboarder {
     const owner = session.owner
     const localpart = extractLocalpart(creds.bot_user_id)
     const suggested = `matrix-${localpart}`.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 50)
+    const rawOwnerId = typeof owner.platform_user_id === 'string' ? owner.platform_user_id.trim() : ''
+    const rawOwnerName = typeof owner.platform_display_name === 'string' ? owner.platform_display_name.trim() : ''
+    const authorizedIdentity = MATRIX_USER_ID_RE.test(rawOwnerId)
+      ? {
+          platform_user_id: rawOwnerId,
+          ...(rawOwnerName ? { platform_display_name: rawOwnerName } : {}),
+        }
+      : undefined
     return {
       env: {
         MATRIX_HOMESERVER_URL: creds.homeserver_url,
@@ -507,10 +521,7 @@ export class MatrixSsoOnboarder implements Onboarder {
         ...(creds.kroki_url ? { MATRIX_KROKI_URL: creds.kroki_url } : {}),
       },
       suggested_name: suggested,
-      authorized_identity: {
-        platform_user_id: owner.platform_user_id,
-        ...(owner.platform_display_name ? { platform_display_name: owner.platform_display_name } : {}),
-      },
+      ...(authorizedIdentity ? { authorized_identity: authorizedIdentity } : {}),
     }
   }
 

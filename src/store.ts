@@ -117,6 +117,28 @@ export class Store {
     return { session: nextSession, created: !old }
   }
 
+  addParticipants(sessionId: string, userIds: string[]): Session {
+    const current = this.session(sessionId)
+    const existing = new Set(current.participants.map(p => p.platform_user_id))
+    const additions: Session['participants'] = []
+    for (const raw of userIds) {
+      const uid = raw.trim()
+      if (!uid || existing.has(uid)) continue
+      existing.add(uid)
+      additions.push({ friend_id: '', platform_user_id: uid, role: 'member' })
+    }
+    if (additions.length === 0) return current
+    const updated: Session = {
+      ...current,
+      participants: [...current.participants, ...additions],
+      updated_at: generateTimestamp(),
+    }
+    const next = new Map(this.sessions).set(sessionId, updated)
+    atomicWriteText(this.sessionsFile, JSON.stringify([...next.values()], null, 2))
+    this.sessions = next
+    return updated
+  }
+
   removeSession(id: string): Session | undefined {
     const old = this.sessions.get(id)
     if (!old) return undefined

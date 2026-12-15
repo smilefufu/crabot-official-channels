@@ -1,6 +1,6 @@
 module_id: channel-matrix
 name: Matrix
-version: 0.1.1
+version: 0.1.2
 module_type: channel
 description: 企业私有化 Matrix 私聊与群聊渠道，支持 Authentik SSO 一键授权创建专属归属 Bot、Markdown/Mermaid 转图、Thread 讨论与 Outline 文档联动
 protocol_version: "0.2.0"
@@ -18,15 +18,18 @@ onboarding_methods:
     handler: dist/onboard.js
     params_schema:
       type: object
+      required:
+        - homeserver_url
       properties:
         homeserver_url:
           type: string
+          format: uri
           title: 企业 Matrix 地址
-          description: 例如 https://im.vongcloud.com（留空将在打开的页面中填写并记忆）
+          description: 企业 Matrix Homeserver 地址，例如 https://im.vongcloud.com
         display_name:
           type: string
           title: Bot 显示昵称
-          default: "Crabot"
+          description: 留空则按企业 SSO 姓名自动生成（如「张三 的 Crabot」）
 config_schema:
   type: object
   required: [MATRIX_HOMESERVER_URL, MATRIX_BOT_USER_ID]

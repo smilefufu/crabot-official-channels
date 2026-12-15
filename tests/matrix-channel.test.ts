@@ -930,4 +930,130 @@ describe('MatrixChannel & Cordis host integration', () => {
     ])
     await channel.stop()
   })
+
+  it('hydrates silent group participants (e.g. auto-claimed Master) via getJoinedMembers with TTL & member invalidation', async () => {
+    const dir = makeTempDir()
+    const api = new MockMatrixApi()
+    api.joinedMembers['!group1:im.vongcloud.com'] = {
+      '@crabot-dev:im.vongcloud.com': { display_name: 'Crabot Dev' },
+      '@alice:im.vongcloud.com': { display_name: 'Alice' },
+      '@master:im.vongcloud.com': { display_name: 'Boss' },
+    }
+    let joinedMemberQueries = 0
+    const origGetJoinedMembers = api.getJoinedMembers.bind(api)
+    api.getJoinedMembers = async (roomId: string) => {
+      joinedMemberQueries++
+      return origGetJoinedMembers(roomId)
+    }
+
+    let nowMs = 1_700_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+
+    const channel = new MatrixChannel({ module_id: 'channel-matrix', port: 18113, data_dir: dir, env: BASE_ENV }, { api })
+    try {
+      await channel.start()
+
+      // Colleague @alice speaks mentioning Bot, while @master is silently in the room
+      await channel.processSyncResponse(
+        {
+          next_batch: 'b10',
+          rooms: {
+            join: {
+              '!group1:im.vongcloud.com': {
+                timeline: {
+                  events: [
+                    {
+                      event_id: '$msg_colleague',
+                      type: 'm.room.message',
+                      sender: '@alice:im.vongcloud.com',
+                      origin_server_ts: nowMs,
+                      content: {
+                        msgtype: 'm.text',
+                        body: '@Crabot Dev check status',
+                        'm.mentions': { user_ids: ['@crabot-dev:im.vongcloud.com'] },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        false,
+      )
+
+      const svc = channel.channelService()
+      const sessionId = ((await svc.methods.get_sessions({})) as { items: Array<{ id: string }> }).items[0].id
+
+      // 1. Hydrates @master on first lookup even though @master never spoke
+      const res1 = (await svc.methods.get_session({
+        session_id: sessionId,
+        hydrate_participant_user_ids: ['@master:im.vongcloud.com', '@stranger:im.vongcloud.com'],
+      })) as { session: { participants: Array<{ platform_user_id: string }> } }
+      expect(res1.session.participants.map(p => p.platform_user_id)).toEqual([
+        '@alice:im.vongcloud.com',
+        '@master:im.vongcloud.com',
+      ])
+      expect(joinedMemberQueries).toBe(1)
+
+      // 2. Subsequent call requesting already-hydrated @master does NOT re-query getJoinedMembers (even past TTL)
+      nowMs += 31_000
+      await svc.methods.get_session({
+        session_id: sessionId,
+        hydrate_participant_user_ids: ['@master:im.vongcloud.com'],
+      })
+      expect(joinedMemberQueries).toBe(1)
+
+      // 3. Negative lookup for @latejoiner queries once after TTL, then suppresses repeat queries within 30s TTL
+      const resMissing1 = (await svc.methods.get_session({
+        session_id: sessionId,
+        hydrate_participant_user_ids: ['@latejoiner:im.vongcloud.com'],
+      })) as { session: { participants: Array<{ platform_user_id: string }> } }
+      expect(resMissing1.session.participants.map(p => p.platform_user_id)).not.toContain('@latejoiner:im.vongcloud.com')
+      expect(joinedMemberQueries).toBe(2)
+
+      await svc.methods.get_session({
+        session_id: sessionId,
+        hydrate_participant_user_ids: ['@latejoiner:im.vongcloud.com'],
+      })
+      expect(joinedMemberQueries).toBe(2)
+
+      // Simulate @latejoiner joining via /sync m.room.member -> invalidates TTL immediately
+      api.joinedMembers['!group1:im.vongcloud.com']['@latejoiner:im.vongcloud.com'] = { display_name: 'Late Joiner' }
+      await channel.processSyncResponse(
+        {
+          next_batch: 'b11',
+          rooms: {
+            join: {
+              '!group1:im.vongcloud.com': {
+                timeline: {
+                  events: [
+                    {
+                      event_id: '$ev_member_join',
+                      type: 'm.room.member',
+                      state_key: '@latejoiner:im.vongcloud.com',
+                      sender: '@latejoiner:im.vongcloud.com',
+                      origin_server_ts: nowMs,
+                      content: { membership: 'join', displayname: 'Late Joiner' },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        false,
+      )
+
+      const resJoined = (await svc.methods.get_session({
+        session_id: sessionId,
+        hydrate_participant_user_ids: ['@latejoiner:im.vongcloud.com'],
+      })) as { session: { participants: Array<{ platform_user_id: string }> } }
+      expect(joinedMemberQueries).toBe(3)
+      expect(resJoined.session.participants.map(p => p.platform_user_id)).toContain('@latejoiner:im.vongcloud.com')
+    } finally {
+      vi.restoreAllMocks()
+      await channel.stop()
+    }
+  })
 })

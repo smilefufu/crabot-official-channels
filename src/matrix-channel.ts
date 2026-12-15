@@ -114,10 +114,12 @@ export class MatrixChannel {
 
   private static readonly THREAD_PARTICIPATION_CACHE_MAX = 2000
   private static readonly COLD_THREAD_CHECK_TIMEOUT_MS = 3000
+  private static readonly HYDRATE_MEMBERS_TTL_MS = 30_000
   private readonly displayNames = new Map<string, string>()
   private readonly seenEvents = new Set<string>()
   private readonly joiningRooms = new Set<string>()
   private readonly participatedThreads = new Map<string, boolean>()
+  private readonly hydratedMembersCheckedAt = new Map<string, number>()
   private pending: Promise<unknown> = Promise.resolve()
   private queued = 0
   private accepting = true
@@ -385,14 +387,21 @@ export class MatrixChannel {
     if (res.rooms?.join) {
       for (const [roomId, roomSync] of Object.entries(res.rooms.join)) {
         const stateAndTimeline = [...(roomSync.state?.events ?? []), ...(roomSync.timeline?.events ?? [])]
+        let sawMemberChange = false
         for (const ev of stateAndTimeline) {
-          if (ev.type === 'm.room.member' && ev.state_key && typeof ev.content?.displayname === 'string') {
-            this.displayNames.set(ev.state_key, ev.content.displayname)
+          if (ev.type === 'm.room.member') {
+            sawMemberChange = true
+            if (ev.state_key && typeof ev.content?.displayname === 'string') {
+              this.displayNames.set(ev.state_key, ev.content.displayname)
+            }
           }
         }
 
         if (isInitialSync) {
           continue
+        }
+        if (sawMemberChange) {
+          this.hydratedMembersCheckedAt.delete(roomId)
         }
 
         for (const event of roomSync.timeline?.events ?? []) {
@@ -756,6 +765,47 @@ export class MatrixChannel {
     }
   }
 
+  private async getSession(params: {
+    session_id: string
+    hydrate_participant_user_ids?: string[]
+  }): Promise<{ session: Session }> {
+    let session = this.store.session(params.session_id)
+    if (
+      session.type === 'group' &&
+      Array.isArray(params.hydrate_participant_user_ids) &&
+      params.hydrate_participant_user_ids.length > 0
+    ) {
+      const existing = new Set(session.participants.map(p => p.platform_user_id))
+      const missing: string[] = []
+      const seenReq = new Set<string>()
+      for (const raw of params.hydrate_participant_user_ids) {
+        if (typeof raw !== 'string') continue
+        const uid = raw.trim()
+        if (!uid || seenReq.has(uid)) continue
+        seenReq.add(uid)
+        if (!existing.has(uid)) missing.push(uid)
+      }
+      const lastChecked = this.hydratedMembersCheckedAt.get(session.platform_session_id)
+      if (
+        missing.length > 0 &&
+        (lastChecked === undefined || Date.now() - lastChecked >= MatrixChannel.HYDRATE_MEMBERS_TTL_MS)
+      ) {
+        this.hydratedMembersCheckedAt.set(session.platform_session_id, Date.now())
+        const res = await this.api.getJoinedMembers(session.platform_session_id).catch(() => undefined)
+        if (res?.joined) {
+          for (const [userId, info] of Object.entries(res.joined)) {
+            if (info?.display_name) this.displayNames.set(userId, info.display_name)
+          }
+          const present = missing.filter(uid => Object.prototype.hasOwnProperty.call(res.joined, uid))
+          if (present.length > 0) {
+            session = this.store.addParticipants(session.id, present)
+          }
+        }
+      }
+    }
+    return { session }
+  }
+
   private async syncSessions() {
     const direct = await this.api.getDirectAccountData().catch(() => ({}))
     this.store.setDirectRooms(direct)
@@ -835,7 +885,7 @@ export class MatrixChannel {
             p?.pagination,
           ),
 
-        get_session: (p: { session_id: string }) => ({ session: this.store.session(p.session_id) }),
+        get_session: (p: { session_id: string; hydrate_participant_user_ids?: string[] }) => this.getSession(p),
 
         delete_session: (p: { session_id: string }) =>
           this.serial(async () => {

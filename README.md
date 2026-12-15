@@ -6,8 +6,8 @@
 
 ## 核心特性
 
-1. **一键企业 SSO 授权 + 单 Bot 独立凭据隔离（v0.1.1 新增，也兼容 Appservice `as_token`）**
-   - 实现 `onboarding_methods`（`dist/onboard.js`）：点击「一键企业登录授权」即可通过 Authentik SSO 跳转授权，自动向 MAS 签发仅归属于本人的 Bot 账号（`@bot-<员工>-<随机>:im.vongcloud.com`）与独立 Personal Access Token（`MATRIX_ACCESS_TOKEN`），互不越权且可在 `https://im.vongcloud.com/_crabot/bots` 查看归属与随时吊销；
+1. **一键企业 SSO 授权 + 单 Bot 独立凭据隔离（v0.1.1 起支持，v0.1.2 对齐通用 `params_schema` 与自动认主规范，并支持群成员动态水合）**
+   - 实现 `onboarding_methods`（`dist/onboard.js` + `params_schema`）：在 Crabot 表单直接填写 `homeserver_url`（或兼容旧版通过本地引导页输入）后经 Authentik SSO 跳转授权，向 MAS 签发仅归属于本人的 Bot 账号（`@bot-<员工>-<随机>:im.vongcloud.com`）与独立携带 `device_id` 的 Personal Access Token（`MATRIX_ACCESS_TOKEN`），返回标准 `authorized_identity` 用于 Crabot 自动认主，可在 `https://im.vongcloud.com/_crabot/bots` 查看归属、发起对话或随时吊销；
    - 同时保留 Appservice `MATRIX_AS_TOKEN` + `?user_id=` 兼容模式，无需维护短效 OIDC 刷新；
    - 仅丢弃本 Bot 自身回显，允许同一群内多个 Crabot Agent 互相 `@` 并保留 `m.mentions`；
    - 群聊默认 `only_respond_to_mentions = true`（支持 `update_config` 热更新），真实提及（`m.mentions.user_ids` / `matrix.to` 链接）或回复本 Bot 消息均触发；群内 Thread 支持 D2 三层跟帖放行（内存 LRU 缓存 → 30 天本地缓存 → 3 秒远端 `/relations/.../m.thread` 冷校验）；私聊无需 `@`；收到 `is_direct` 邀请自动加入并识别为 `private` 会话。
@@ -70,7 +70,7 @@ pnpm run start:standalone
 | `MATRIX_KROKI_URL` | `https://im.vongcloud.com/_crabot/kroki/mermaid/png` | 同源自动附带 `Bearer <Token>` 鉴权 |
 | `MATRIX_OUTLINE_URL` / `API_KEY` | `https://docs.vongcloud.com`（可选） | 启用群聊 `📝` 一键转存 Outline 文档；原生 MCP 端点为 `https://docs.vongcloud.com/mcp` |
 
-已支持的 18 个 RPC 方法（与 Crabot Channel Protocol v0.1.12 一致）：
+已支持的 18 个 RPC 方法（与 Crabot Channel Protocol v0.1.12 一致，`get_session` 支持 `hydrate_participant_user_ids` 按房间在场成员补齐参与者）：
 `get_capabilities`, `send_message`, `add_reaction`, `fetch_image`, `fetch_media`, `get_config`, `update_config`, `get_sessions`, `get_session`, `delete_session`, `get_history`, `get_message`, `get_platform_user_info`, `find_or_create_private_session`, `sync_sessions`, `list_contacts`, `list_groups`, `list_group_members`。
 
 ---
