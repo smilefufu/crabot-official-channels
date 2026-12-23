@@ -10,7 +10,7 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "@crabot/channel-sdk": "file:../crabot-channel-sdk",
+    "@crabot/channel-sdk": "^0.1.0",
     "@slack/socket-mode": "3.1.0",
     "@slack/web-api": "8.2.0",
     "marked": "15.0.12"
@@ -22,11 +22,6 @@
     "typescript": "~5.8.0",
     "undici": "7.30.1",
     "vitest": "^1.6.1"
-  },
-  "pnpm": {
-    "patchedDependencies": {
-      "@slack/socket-mode@3.1.0": "patches/@slack__socket-mode@3.1.0.patch"
-    }
   },
   "files": [
     "dist",

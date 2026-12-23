@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  channels-and-registry:
+    name: Channels & Registry (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all channels
+        run: pnpm run build
+
+      - name: Test all channels
+        run: pnpm run test
+
+      - name: Pack and verify all 7 channel tarballs
+        run: pnpm run pack:channels
+
+      - name: Verify signed registry catalog
+        run: pnpm run verify:registry
+
+  slack-cross-platform:
+    name: Slack (${{ matrix.platform }}-${{ matrix.arch }})
+    timeout-minutes: ${{ matrix.platform == 'windows' && matrix.arch == 'arm64' && 40 || 20 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+            arch: x64
+          - os: macos-15
+            platform: darwin
+            arch: arm64
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+          - os: windows-latest
+            platform: windows
+            arch: x64
+          - os: windows-11-arm
+            platform: windows
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Protect the Windows test checkout ACL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $env:GITHUB_WORKSPACE -AclObject $acl
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: 'pnpm'
+
+      - name: Fetch pinned Crabot host helper source for Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          helper_dir="$RUNNER_TEMP/crabot-host-helper"
+          rm -rf "$helper_dir"
+          git init "$helper_dir"
+          git -C "$helper_dir" fetch --depth 1 https://github.com/smilefufu/crabot.git 65dfa4d67871bdcfef94f97c992c0d8ba1ccdea6
+          git -C "$helper_dir" checkout --detach FETCH_HEAD
+
+      - name: Protect Windows host helper ACL and export CRABOT_PRODUCT_ROOT
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $helper = Join-Path $env:RUNNER_TEMP 'crabot-host-helper'
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $helper -AclObject $acl
+          Add-Content -Path $env:GITHUB_ENV -Value "CRABOT_PRODUCT_ROOT=$helper"
+
+      - name: Build crabot-hidden-console.exe from pinned Crabot commit
+        if: runner.os == 'Windows'
+        shell: bash
+        run: (cd "$CRABOT_PRODUCT_ROOT" && node scripts/build-native.mjs)
+
+      - name: Install workspace dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Build crabot-channel-slack
+        shell: bash
+        run: pnpm --filter crabot-channel-slack run build
+
+      - name: Run crabot-channel-slack tests
+        shell: bash
+        run: pnpm --filter crabot-channel-slack run test
+
+      - name: Official Slack CLI 4.11.0 native hooks smoke
+        shell: bash
+        run: node scripts/smoke-slack-onboarding.mjs

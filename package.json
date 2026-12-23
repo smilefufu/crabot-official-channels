@@ -1,0 +1,26 @@
+{
+  "name": "crabot-official-channels",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "pnpm -r run build",
+    "test": "pnpm -r run test",
+    "pack:channels": "node scripts/pack-channel.mjs --all",
+    "verify:registry": "node scripts/verify-registry.mjs",
+    "release:channel": "node scripts/release-channel.mjs",
+    "release:registry": "node scripts/release-registry.mjs",
+    "check:npmmirror": "node scripts/check-npmmirror.mjs"
+  },
+  "pnpm": {
+    "patchedDependencies": {
+      "@slack/socket-mode@3.1.0": "packages/crabot-channel-slack/patches/@slack__socket-mode@3.1.0.patch"
+    },
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

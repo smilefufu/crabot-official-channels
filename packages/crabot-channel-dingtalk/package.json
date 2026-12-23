@@ -17,7 +17,7 @@
   "author": "Crabot Team",
   "license": "Apache-2.0",
   "dependencies": {
-    "@crabot/channel-sdk": "file:../crabot-channel-sdk",
+    "@crabot/channel-sdk": "^0.1.0",
     "dingtalk-stream-sdk-nodejs": "^2.0.4"
   },
   "devDependencies": {
